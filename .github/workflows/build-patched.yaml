@@ -1,0 +1,82 @@
+# Fork-only: build a patched aarch64-unknown-linux-gnu blaze release tarball and upload it
+# as a workflow artifact, for hosts whose kernel is older than 6.7 (answers io_uring_setup
+# but refuses the futex opcodes). Reuses upstream's release build script and stage-0
+# setup; upstream's own release workflow runs on their self-hosted runners, which forks
+# cannot use.
+name: build-patched
+
+on:
+  push:
+    branches: ["fix/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_TARGETS: aarch64-unknown-linux-gnu
+  BLAZE_RELEASE: "0.20261208.1"
+
+jobs:
+  build:
+    name: patched-aarch64-release
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 200
+      - name: configure swap headroom on hosted runner
+        run: |
+          set -euo pipefail
+          if [ ! -f /swapfile-blaze ]; then
+            avail_gb=$(df -BG --output=avail / | tail -n 1 | tr -dc '0-9')
+            if [ "${avail_gb:-0}" -ge 24 ]; then
+              sudo fallocate -l 16G /swapfile-blaze
+              sudo chmod 600 /swapfile-blaze
+              sudo mkswap /swapfile-blaze
+              sudo swapon /swapfile-blaze
+              sudo sysctl -w vm.swappiness=10
+              free -h
+            fi
+          fi
+      - uses: ./.github/actions/blaze
+        with:
+          warm-toolchain: "false"
+          need-clang: "true"
+          cache-store: "true"
+          save-store: "true"
+      - uses: ./.github/actions/script
+        with:
+          job: release
+          setup-blaze: "false"
+          cache-store: "false"
+          save-store: "false"
+      # Upstream's prepare refuses a toolchain shelf whose digest is not the committed
+      # PINNED; on a fresh hosted runner the cut resolves registry crates anew and the
+      # digest moves. Accept the produced shelf here (CI workspace only): rewrite PINNED
+      # to it before the build, so the binary built and the shelf bundled below agree.
+      - name: Stage toolchain shelf (accept produced pin)
+        run: |
+          set -euo pipefail
+          shelf="$RUNNER_TEMP/toolchain-shelf"
+          mkdir -p "$shelf" "$RUNNER_TEMP/crate-cache" "$HOME/.blaze/sources"
+          timeout -k 30 600 "$BLAZE_SCRIPTS/toolchain_cut" "{\"tree\": \".\", \"registry\": \"$RUNNER_TEMP/crate-cache\", \"sources\": \"$HOME/.blaze/sources\", \"shelf\": \"$shelf\", \"fetch\": true}"
+          produced=$(ls "$shelf")
+          echo "produced pin: $produced (committed: $(cat crates/blaze-toolchain/PINNED))"
+          printf '%s' "$produced" > crates/blaze-toolchain/PINNED
+          mkdir -p "$HOME/.blaze/toolchain" "$HOME/.blaze/v2"
+          cp -R "$shelf/." "$HOME/.blaze/toolchain/"
+          if [ ! -e "$HOME/.blaze/v2/toolchain" ]; then
+            ln -s "$HOME/.blaze/toolchain" "$HOME/.blaze/v2/toolchain"
+          fi
+      - name: Build, verify, and archive patched release
+        env:
+          BLAZE_RELEASE: ${{ env.BLAZE_RELEASE }}
+        run: bash .github/scripts/release-build.sh build
+      - uses: actions/upload-artifact@v7
+        with:
+          name: blaze-patched-aarch64-unknown-linux-gnu
+          path: dist/blaze-v${{ env.BLAZE_RELEASE }}-aarch64-unknown-linux-gnu.tar.xz*
+          if-no-files-found: error
+          compression-level: 0

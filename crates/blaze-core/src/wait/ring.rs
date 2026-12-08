@@ -20,8 +20,11 @@
 //!
 //! Linux 6.7 is the wait ring's floor (`IORING_OP_WAITID`, `IORING_OP_FUTEX_WAIT`,
 //! `IORING_OP_FUTEX_WAKE`); the setup flags (6.1) and both wait-argument forms are supported
-//! from there on. Nothing else is probed: a kernel without one of these fails the wait with
-//! an error naming it.
+//! from there on. The futex opcodes are probed once ([`futex_ops_supported`]): a kernel
+//! older than 6.7 that answers `io_uring_setup` with the ring's setup flags but refuses
+//! the futex opcodes with `EINVAL` has no usable wait ring, and the process chooses the
+//! direct driver instead (`wait/choice.rs`). A ring for any other purpose fails the wait
+//! with an error naming it.
 //!
 //! The sandbox launcher stays off this ring: its seccomp filter refuses io_uring to what it
 //! launches, and it waits between its fork and its exec, where nothing may be made. What it
@@ -701,6 +704,38 @@ fn with_ring<T>(
     })
 }
 
+/// Whether this kernel's io_uring takes the futex opcodes the wait ring parks on
+/// (`IORING_OP_FUTEX_WAIT`, 6.7): asked once, at a process's first wait with no driver
+/// chosen (`wait/choice.rs`), so a kernel without them (or one whose seccomp filter refuses
+/// `io_uring_setup`, so no ring can be made at all) waits with the direct driver from then
+/// on instead of failing its first park with `EINVAL` naming nothing.
+///
+/// The probe wait expects a value the scratch word does not hold, so a kernel that knows
+/// the opcode completes it at once with `EAGAIN` (a wait that ended: [`Waited::Ready`]) and
+/// one that does not with `EINVAL`, which [`WaitRing::futex_wait`] returns as the wait's
+/// error. A ring that cannot be made is likewise `false`: setup flags a kernel refuses
+/// (unknown bits answer `EINVAL`) leave no ring to wait on either way.
+pub(crate) fn futex_ops_supported() -> bool {
+    let word = AtomicU32::new(1);
+    let clock = Monotonic::new();
+    let deadline = Deadline::after(clock.now(), Duration::from_millis(250));
+    match with_ring("probing io_uring futex support", |ring| {
+        ring.futex_wait(
+            "probing io_uring futex support",
+            word.as_ptr(),
+            FUTEX2_U32_PRIVATE,
+            0,
+            Some(deadline),
+            &clock,
+        )
+    }) {
+        // Ended at once (`EAGAIN`: the values differed) or queued and met the deadline:
+        // the opcode was taken either way.
+        Ok(Waited::Ready(()) | Waited::Deadline) => true,
+        Err(_) => false,
+    }
+}
+
 /// The futex of a [`super::Parker`] on Linux: a wait through this thread's ring, a wake
 /// through the waker's ring where it has one and with a plain `FUTEX_WAKE` where it has none.
 pub(crate) struct Futexes;
@@ -840,6 +875,18 @@ mod tests {
     /// seccomp filter or disabled in the kernel).
     fn uring_available() -> bool {
         matches!(linux::probe_setup_null(), Errno::Fault)
+    }
+
+    /// Where the ring runs at all, the futex probe finds its opcodes: setup being reachable
+    /// is not the same question on a kernel that answers setup yet refuses the futex ops
+    /// (older than 6.7), which is the case [`futex_ops_supported`] exists for; this host
+    /// has them, or the ring tests below have nothing to run on.
+    #[test]
+    fn the_futex_probe_finds_the_opcodes_where_the_ring_runs() {
+        if !uring_available() {
+            return;
+        }
+        assert!(futex_ops_supported(), "the probe refused IORING_OP_FUTEX_WAIT on a host whose ring runs");
     }
 
     /// A sleep on this thread's ring ends at its deadline on whichever wait-argument form this
