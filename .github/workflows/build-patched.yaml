@@ -1,0 +1,145 @@
+# Fork-only: build a patched aarch64-unknown-linux-gnu blaze and upload the binaries as a
+# workflow artifact, for hosts whose kernel is older than 6.7 (answers io_uring_setup but
+# refuses the futex opcodes the wait ring parks on).
+#
+# Based on the v0.20261205.0 tag, not current main: that release's toolchain shelf is
+# published (its tarball bundles the manifest this tree's PINNED names), so the build keeps
+# the committed PINNED untouched and const/record cache hits land. Re-cutting the toolchain
+# on a fresh runner resolves registry crates anew, moves the shelf digest, and a rewritten
+# PINNED then misses every record cache (and trips a const-eval limit in the AOT builder).
+name: build-patched
+
+on:
+  push:
+    branches: ["fix/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BLAZE_RELEASE: "0.20261205.1"
+  BLAZE_CORES: all
+
+jobs:
+  build:
+    name: patched-aarch64
+    runs-on: ubuntu-26.04-arm
+    # A cold store on a 4-core hosted runner needs the whole 6 h: checking ~35 min and
+    # compiling ~2.7 h were measured, with export/link still to go. The previous run was
+    # killed by a 12000 s bound during link, after compiling finished.
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 50
+      # Reclaim the runner image's unused toolchains before the build: a cold blaze store
+      # plus a 16G swapfile needs the room (same cleanup as the kernel-build workflows).
+      - name: Clean up disk space
+        uses: endersonmenezes/free-disk-space@v3
+        with:
+          remove_android: true
+          remove_dotnet: true
+          remove_haskell: true
+          remove_tool_cache: true
+          remove_swap: true
+          remove_packages: "azure-cli google-cloud-cli microsoft-edge-stable google-chrome-stable firefox postgresql* temurin-* *llvm* mysql* dotnet-sdk-*"
+          remove_packages_one_command: true
+          remove_folders: "/usr/share/swift /usr/share/miniconda /usr/share/az* /usr/local/lib/node_modules /usr/local/share/chromium /usr/local/share/powershell /usr/local/julia /usr/local/aws-cli /usr/local/aws-sam-cli /usr/share/gradle"
+          rm_cmd: "rmz"
+          rmz_version: "3.1.1"
+          testing: false
+      - name: configure swap headroom on hosted runner
+        run: |
+          set -euo pipefail
+          if [ ! -f /swapfile-blaze ]; then
+            avail_gb=$(df -BG --output=avail / | tail -n 1 | tr -dc '0-9')
+            if [ "${avail_gb:-0}" -ge 24 ]; then
+              sudo fallocate -l 16G /swapfile-blaze
+              sudo chmod 600 /swapfile-blaze
+              sudo mkswap /swapfile-blaze
+              sudo swapon /swapfile-blaze
+              sudo sysctl -w vm.swappiness=10
+              free -h
+            fi
+          fi
+      # Stage-0 is this tag's own release, not the older floor in .github/blaze-cli-version:
+      # the floor binary predates this tree's lockfile (rustls -> blaze_ed25519) and refuses
+      # its body ids. The matching release was built from this tree, so its records align.
+      - id: blaze-setup
+        uses: ./.github/actions/blaze
+        with:
+          version: "0.20261205.0"
+          need-clang: "true"
+          cache-store: "true"
+          save-store: "true"
+      # The shelf this tree's PINNED names, from the matching release tarball: merged into
+      # the stage-0 shelf for the build, and bundled into the artifact for the target host.
+      - name: Install this tree's toolchain shelf from the matching release
+        run: |
+          set -euo pipefail
+          ver=$(tr -d '[:space:]' < .github/blaze-cli-version)
+          # blaze-cli-version at this tag is the stage-0 floor; the matching release for
+          # this tree's PINNED is the tag this branch is based on.
+          rel="0.20261205.0"
+          curl -fsSL "https://blaze-releases.ix.dev/v${rel}/blaze-v${rel}-aarch64-unknown-linux-gnu.tar.xz" -o "$RUNNER_TEMP/floor.tar.xz"
+          mkdir -p "$HOME/.blaze/toolchain" patched/toolchain
+          tar -xJf "$RUNNER_TEMP/floor.tar.xz" --strip-components=1 -C patched "blaze-v${rel}-aarch64-unknown-linux-gnu/toolchain"
+          cp -Rn patched/toolchain/. "$HOME/.blaze/toolchain/" || true
+          pinned=$(tr -d '[:space:]' < crates/blaze-toolchain/PINNED)
+          test -f "patched/toolchain/$pinned" || { echo "::error::bundled shelf lacks PINNED manifest $pinned"; exit 1; }
+          echo "shelf pin ok: $pinned (stage-0 floor $ver)"
+      # One step per binary, uploaded immediately: the main binary is the fix, and a later
+      # failure (launcher/shim, job timeout) must not lose it.
+      - name: Build patched blaze
+        env:
+          BLAZE_RELEASE: ${{ env.BLAZE_RELEASE }}
+        run: |
+          set -euo pipefail
+          mkdir -p patched
+          timeout -k 30 17000 "$HOME/.blaze/bin/blaze" build --aot-experimental -p blaze-cli --bin blaze -o "patched/blaze-$BLAZE_RELEASE" --remote-cache https://pkg.ix.dev --stats
+          chmod 755 "patched/blaze-$BLAZE_RELEASE"
+          ln -sf "blaze-$BLAZE_RELEASE" patched/blaze
+          cp LICENSE-APACHE LICENSE-MIT README.md patched/
+          ls -la patched/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: blaze-patched-aarch64-unknown-linux-gnu
+          path: patched
+          if-no-files-found: error
+          compression-level: 0
+      - name: Build blaze-launcher and blaze-fact-shim
+        run: |
+          set -euo pipefail
+          timeout -k 30 1800 "$HOME/.blaze/bin/blaze" build --aot-experimental -p blaze-launcher --bin blaze-launcher -o patched/blaze-launcher --remote-cache https://pkg.ix.dev --stats
+          timeout -k 30 1800 "$HOME/.blaze/bin/blaze" build --aot-experimental -p blaze-fact-shim --bin blaze-fact-shim -o patched/blaze-fact-shim --remote-cache https://pkg.ix.dev --stats
+          chmod 755 patched/blaze-launcher patched/blaze-fact-shim
+          ls -la patched/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: blaze-patched-launcher-shim
+          path: |
+            patched/blaze-launcher
+            patched/blaze-fact-shim
+          if-no-files-found: error
+          compression-level: 0
+      # Save the incremental store even when a build step timed out: records commit per
+      # phase, so a killed cold build still leaves a warm store the next run resumes from
+      # (restore-keys fall back to this branch's prefix). Without this step every run
+      # starts cold and a full build does not fit the job cap on a 4-core runner.
+      - name: save incremental blaze store
+        if: always() && steps.blaze-setup.outputs.store-cache-hit != 'true' && steps.blaze-setup.outputs.store-cache-key != ''
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.blaze/store
+            ~/.blaze/sources
+            ~/.blaze/proc-macro
+            ~/.blaze/build-script
+            ~/.blaze/native-code-v1
+            ~/.blaze/native-sysroot-v1
+            ~/.blaze/warm-toolchain
+            ~/.blaze/c-cache
+            ~/.blaze/sdk-answers
+            ~/.blaze/pgo
+          key: ${{ steps.blaze-setup.outputs.store-cache-key }}

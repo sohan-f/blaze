@@ -86,7 +86,10 @@ use blaze_own::{Alloc, SharedAlloc};
 pub(crate) const REQUEST_RESERVE: usize = crate::engine_check::REQUEST_FRAME;
 
 /// The most one phase's arena takes: a cap of address space, as [`REQUEST_RESERVE`].
-pub(crate) const PHASE_RESERVE: usize = 64 << 30;
+/// 16 GiB for the same reason as [`crate::engine_check::REQUEST_FRAME`]: alive beside the
+/// request frame and arena and the 256 GiB chunk space, a 64 GiB cap exhausts a 40-bit
+/// user address space (512 GiB) with ENOMEM on a reservation that commits nothing.
+pub(crate) const PHASE_RESERVE: usize = 16 << 30;
 
 /// The tags the arenas' pages count to, each its own so the status's `memory by tag` line names
 /// which holds the memory (tempo, 2026-11-18, tree b45a62c58e: `Other` held 15.8 GB over two

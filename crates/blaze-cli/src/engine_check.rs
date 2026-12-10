@@ -5095,7 +5095,14 @@ pub(crate) struct Opts<'f> {
 /// names-only run) before a crate environment's pairs were refused at 95.7 s (g114729): the
 /// stages' lists grow with the project, so their frame is sized by the machine's memory, whose
 /// limit is the kernel's (rule 50).
-pub(crate) const REQUEST_FRAME: usize = 64 << 30;
+///
+/// 32 GiB, not 64: several of these caps are alive at once beside blaze-mem's 256 GiB chunk
+/// space, and a 40-bit user address space (512 GiB; common on arm64 kernels built without
+/// LPA2) cannot hold them all — a 32 GiB half-reservation then fails with ENOMEM long before
+/// committed memory is anywhere near the cap. Committed use stays far below 32 GiB; hitting
+/// the cap fails naming it (`MemError::Exhausted`). The phase arena stays at 16 GiB
+/// (`engine_phase_mem.rs`): it is dropped at each phase's end and never holds the answer.
+pub(crate) const REQUEST_FRAME: usize = 32 << 30;
 
 /// What one [`check`] did: its exit status, and the engine's counts.
 pub(crate) struct Checked {

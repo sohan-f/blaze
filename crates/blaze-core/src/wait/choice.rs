@@ -2,9 +2,15 @@
 //! (`wait/ring.rs`) and the direct system calls of a process that runs where io_uring is
 //! refused (`wait/direct.rs`). The sandbox launcher marks what it launches ([`SANDBOXED`] in
 //! the program's environment, which every program it runs inherits), and blaze's `main` reads
-//! the mark before it starts a thread or waits ([`choose_from_env`]). The ring is never tried
-//! to find out (rule no-fallback): with no mark the ring is used, and a kernel or a filter
-//! that refuses it fails the wait with an error naming it.
+//! the mark before it starts a thread or waits ([`choose_from_env`]): with a mark, the direct
+//! driver. With none, a process that chose nothing asks its kernel once, at its first wait,
+//! whether io_uring takes the futex opcodes the ring parks on
+//! (`wait/ring.rs` `futex_ops_supported`, the same typed-probe shape as the wait-argument
+//! form's): a kernel older than 6.7 that answers `io_uring_setup` with the ring's setup
+//! flags yet refuses `IORING_OP_FUTEX_WAIT` with `EINVAL` — setup succeeding proves nothing
+//! about the opcodes — chooses the direct driver there and then, rather than failing its
+//! first park with an `EINVAL` that names nothing. A kernel that takes the opcodes uses
+//! the ring, and a ring failure after that fails the wait naming it.
 //!
 //! The choice is the process's, set once: a second choice, or one made after a thread has
 //! waited, is a panic naming both. A process that never chooses (a test binary, a library's
@@ -122,8 +128,8 @@ pub fn choose(waits: Waits) {
     }
 }
 
-/// The driver this process's waits use: the one chosen, or the ring from a first wait made
-/// with none chosen, after which none can be.
+/// The driver this process's waits use: the one chosen, or from a first wait made with none
+/// chosen the one that wait's probe found ([`first_wait`]), after which none can be.
 #[cfg(target_os = "linux")]
 #[inline]
 pub(crate) fn chosen() -> Waits {
@@ -137,7 +143,18 @@ pub(crate) fn chosen() -> Waits {
 #[cfg(target_os = "linux")]
 #[cold]
 fn first_wait() -> Waits {
-    match CHOSEN.compare_exchange(UNCHOSEN, WAITED, Ordering::SeqCst, Ordering::SeqCst) {
+    // Nothing was chosen (no mark read in `main`): the one probe this process ever makes,
+    // here and nowhere else, before any thread waits on the ring. A kernel whose io_uring
+    // refuses the futex opcodes gets the direct driver from then on; see the module doc.
+    let to = if super::ring::futex_ops_supported() { WAITED } else { DIRECT };
+    match CHOSEN.compare_exchange(UNCHOSEN, to, Ordering::SeqCst, Ordering::SeqCst) {
+        Ok(_) => {
+            if to == DIRECT {
+                Waits::Direct
+            } else {
+                Waits::Ring
+            }
+        }
         Err(DIRECT) => Waits::Direct,
         _ => Waits::Ring,
     }
